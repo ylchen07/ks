@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      ICHOR_VERSION: "0.12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Ichor compiler, runtime, and std
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/yetone/ichor/releases/download/v${ICHOR_VERSION}/ichor-${ICHOR_VERSION}-linux-x64" -o bin/ichor
+          chmod +x bin/ichor
+          curl -fsSL "https://github.com/yetone/ichor/archive/refs/tags/v${ICHOR_VERSION}.tar.gz" | \
+            tar -xz --strip-components=1 "ichor-${ICHOR_VERSION}/runtime" "ichor-${ICHOR_VERSION}/std"
+          ./bin/ichor --version
+
+      - name: Verify, test, and cross-compile all targets
+        run: |
+          ./bin/ichor check ks.ichor
+          ./bin/ichor test ks.ichor
+          mkdir -p dist
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target macos-arm64 -o dist/ks-darwin-arm64
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target linux-x64   -o dist/ks-linux-x64
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target linux-arm64 -o dist/ks-linux-arm64
+          ./dist/ks-linux-x64 --version
+          ./dist/ks-linux-x64 --help > /dev/null
+          ./dist/ks-linux-x64 --skill > /dev/null
+          ls -lh dist/

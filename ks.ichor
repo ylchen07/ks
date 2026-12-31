@@ -1,0 +1,1346 @@
+// ks.ichor — Unified Kubernetes Context Switcher (Azure AKS + AWS EKS + Local) in 100% Pure Ichor
+//
+// Replaces both `sk` (interactive fzf switcher) and `skl` (non-interactive LLM switcher),
+// uses its own TOML config (`~/.config/ks/config.toml`) with zero `kubeswitch`/`switcher`
+// dependency, caches cluster indexes in SQLite, and includes `--skill` for LLM agents.
+//
+// Build & Test:
+//   ./bin/ichor check ks.ichor
+//   ./bin/ichor test ks.ichor
+//   PATH=/nonexistent ./bin/ichor build ks.ichor -o bin/ks
+
+use std.os
+use std.fs
+use std.sqlite
+use std.sys
+use std.str
+use std.bytes
+
+const DEFAULT_TTL_SEC: i64 = 7200 // 2h
+
+// ===========================================================================
+// 1. String, Path, Shell & JSON Utilities
+// ===========================================================================
+
+fn stderr_write(msg: str) with sys.Exec {
+    let _ = os.write_fd_str(2, msg)
+}
+
+fn stderr_ln(msg: str) with sys.Exec {
+    let _ = os.write_fd_str(2, str.concat(msg, "\n"))
+}
+
+fn to_lower_ascii(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 2)
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if b >= 65 && b <= 90 { sb.push_byte(b + 32) } else { sb.push_byte(b) }
+        i += 1
+    }
+    sb.finish()
+}
+
+fn trim_ws(s: str) -> str {
+    var st: i64 = 0
+    var en = str.len(s)
+    while st < en {
+        let c = str.byte_at(s, st) & 255
+        if c == 32 || c == 9 || c == 13 || c == 10 { st += 1 } else { break }
+    }
+    while en > st {
+        let c = str.byte_at(s, en - 1) & 255
+        if c == 32 || c == 9 || c == 13 || c == 10 { en -= 1 } else { break }
+    }
+    str.slice(s, st, en)
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = trim_ws(s)
+    let n = str.len(t)
+    if n >= 2 {
+        let first = str.byte_at(t, 0) & 255
+        let last = str.byte_at(t, n - 1) & 255
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return str.slice(t, 1, n - 1)
+        }
+    }
+    t
+}
+
+fn strip_toml_comment(s: str) -> str {
+    let n = str.len(s)
+    var in_sq: i64 = 0
+    var in_dq: i64 = 0
+    var escaped: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if escaped == 1 {
+            escaped = 0
+        } else if b == 92 && in_dq == 1 {
+            escaped = 1
+        } else if b == 39 && in_dq == 0 {
+            in_sq = if in_sq == 1 { 0 } else { 1 }
+        } else if b == 34 && in_sq == 0 {
+            in_dq = if in_dq == 1 { 0 } else { 1 }
+        } else if b == 35 && in_sq == 0 && in_dq == 0 {
+            return str.slice(s, 0, i)
+        }
+        i += 1
+    }
+    s
+}
+
+fn starts_with(s: str, prefix: str) -> i64 {
+    let sn = str.len(s)
+    let pn = str.len(prefix)
+    if pn > sn { return 0 }
+    if str.eq(str.slice(s, 0, pn), prefix) == 1 { 1 } else { 0 }
+}
+
+fn contains_ci(hay: str, needle: str) -> i64 {
+    let lh = to_lower_ascii(hay)
+    let ln = to_lower_ascii(needle)
+    if str.len(ln) == 0 { return 1 }
+    str.contains(lh, ln)
+}
+
+fn parse_nonneg_i64(s: str) -> i64 {
+    let t = trim_ws(s)
+    let n = str.len(t)
+    if n <= 0 { return -1 }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(t, i) & 255
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+/// Parse durations like "30m", "2h", "1d", "3600s", or plain seconds.
+fn parse_duration_sec(s: str) -> i64 {
+    let t = to_lower_ascii(strip_quotes(s))
+    let n = str.len(t)
+    if n <= 0 { return DEFAULT_TTL_SEC }
+    let last = str.byte_at(t, n - 1) & 255
+    var mult: i64 = 1
+    var num_str = t
+    if last == 115 { // 's'
+        mult = 1
+        num_str = str.slice(t, 0, n - 1)
+    } else if last == 109 { // 'm'
+        mult = 60
+        num_str = str.slice(t, 0, n - 1)
+    } else if last == 104 { // 'h'
+        mult = 3600
+        num_str = str.slice(t, 0, n - 1)
+    } else if last == 100 { // 'd'
+        mult = 86400
+        num_str = str.slice(t, 0, n - 1)
+    }
+    let v = parse_nonneg_i64(num_str)
+    if v <= 0 { return DEFAULT_TTL_SEC }
+    v * mult
+}
+
+fn expand_tilde(path: str, home: str) -> str {
+    if str.len(path) == 0 { return path }
+    if str.eq(path, "~") == 1 { return home }
+    if starts_with(path, "~/") == 1 {
+        return str.concat(home, str.slice(path, 1, str.len(path)))
+    }
+    path
+}
+
+fn shell_quote(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 8)
+    sb.push_byte(39) // '
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if b == 39 {
+            sb.push_str("'\"'\"'")
+        } else {
+            sb.push_byte(b)
+        }
+        i += 1
+    }
+    sb.push_byte(39)
+    sb.finish()
+}
+
+fn hex_digit(v: i64) -> i64 {
+    let d = v & 15
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+fn push_json_str(sb: StringBuilder, s: str) {
+    sb.push_byte(34)
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if b == 34 { sb.push_str("\\\"") }
+        else if b == 92 { sb.push_str("\\\\") }
+        else if b == 10 { sb.push_str("\\n") }
+        else if b == 13 { sb.push_str("\\r") }
+        else if b == 9 { sb.push_str("\\t") }
+        else if b < 32 {
+            sb.push_str("\\u00")
+            sb.push_byte(hex_digit(b >> 4))
+            sb.push_byte(hex_digit(b & 15))
+        } else {
+            sb.push_byte(b)
+        }
+        i += 1
+    }
+    sb.push_byte(34)
+}
+
+fn line_end(s: str, start: i64) -> i64 {
+    let n = str.len(s)
+    var i = start
+    while i < n && (str.byte_at(s, i) & 255) != 10 { i += 1 }
+    i
+}
+
+fn find_byte(s: str, start: i64, target: i64) -> i64 {
+    let n = str.len(s)
+    var i = start
+    while i < n {
+        if (str.byte_at(s, i) & 255) == target { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn ensure_dir_chain(dir: str) with fs.Read, fs.Write {
+    if os.stat_kind(dir) == 2 { return }
+    let n = str.len(dir)
+    var i: i64 = 1
+    while i < n {
+        if (str.byte_at(dir, i) & 255) == 47 {
+            let sub = str.slice(dir, 0, i)
+            if os.stat_kind(sub) != 2 {
+                let _ = os.mkdir(sub, 448) // 0700
+            }
+        }
+        i += 1
+    }
+    if os.stat_kind(dir) != 2 {
+        let _ = os.mkdir(dir, 448)
+    }
+}
+
+// ===========================================================================
+// 2. Native TOML Config Parser (~/.config/ks/config.toml)
+// ===========================================================================
+//
+// Example ~/.config/ks/config.toml:
+//
+//   refresh_after = "2h"
+//   # cache_dir = "~/.cache/ks"
+//   # tmp_dir = "~/.kube/.ks_tmp"
+//
+//   [[stores]]
+//   id = "gitlab"
+//   provider = "azure"
+//   subscription = "<subscription-uuid>"
+//   # resource_group = "rg-prod"   # optional filter
+//   # refresh_after = "1h"         # optional per-store override
+//
+//   [[stores]]
+//   id = "aws-prod"
+//   provider = "aws"               # or "eks"
+//   region = "us-east-1"
+//   profile = "prod"               # optional
+//
+//   [[stores]]
+//   id = "local"
+//   provider = "local"             # or "filesystem"
+//   path = "~/.kube/config"
+
+struct StoreList {
+    kinds: StrVec,
+    ids: StrVec,
+    ttls: Vec[i64],
+    sub_ids: StrVec,
+    rgs: StrVec,
+    regions: StrVec,
+    profiles: StrVec,
+    paths: StrVec
+}
+
+struct KsConfig {
+    default_ttl: i64,
+    cache_dir: str,
+    tmp_dir: str,
+    stores: StoreList
+}
+
+fn new_store_list() -> StoreList {
+    StoreList {
+        kinds: StrVec.with_capacity(8),
+        ids: StrVec.with_capacity(8),
+        ttls: Vec.with_capacity(8),
+        sub_ids: StrVec.with_capacity(8),
+        rgs: StrVec.with_capacity(8),
+        regions: StrVec.with_capacity(8),
+        profiles: StrVec.with_capacity(8),
+        paths: StrVec.with_capacity(8)
+    }
+}
+
+fn push_store(
+    stores: StoreList,
+    kind: str,
+    id: str,
+    ttl: i64,
+    sub_id: str,
+    rg: str,
+    region: str,
+    profile: str,
+    path: str
+) {
+    let k = to_lower_ascii(strip_quotes(kind))
+    if str.len(k) == 0 { return }
+    let norm_k = if str.eq(k, "aws") == 1 || str.eq(k, "eks") == 1 {
+        "eks"
+    } else if str.eq(k, "azure") == 1 || str.eq(k, "aks") == 1 {
+        "azure"
+    } else if str.eq(k, "local") == 1 || str.eq(k, "filesystem") == 1 || str.eq(k, "file") == 1 {
+        "filesystem"
+    } else {
+        k
+    }
+    let norm_id = if str.len(id) > 0 { id } else { norm_k }
+    stores.kinds.push(norm_k)
+    stores.ids.push(norm_id)
+    stores.ttls.push(if ttl > 0 { ttl } else { DEFAULT_TTL_SEC })
+    stores.sub_ids.push(sub_id)
+    stores.rgs.push(rg)
+    stores.regions.push(region)
+    stores.profiles.push(profile)
+    stores.paths.push(path)
+}
+
+fn parse_toml_config(toml_text: str, home: str) -> KsConfig {
+    let stores = new_store_list()
+    let n = str.len(toml_text)
+
+    var default_ttl: i64 = DEFAULT_TTL_SEC
+    var cache_dir = ""
+    var tmp_dir = ""
+
+    // section: 0 = global/[defaults]/[settings], 1 = [[stores]], 2 = other ignored table
+    var section: i64 = 0
+    var has_cur: i64 = 0
+
+    var cur_kind = ""
+    var cur_id = ""
+    var cur_ttl: i64 = 0
+    var cur_sub = ""
+    var cur_rg = ""
+    var cur_region = ""
+    var cur_profile = ""
+    var cur_path = ""
+
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(toml_text, pos)
+        let raw_line = strip_toml_comment(str.slice(toml_text, pos, eol))
+        pos = eol + 1
+
+        let trimmed = trim_ws(raw_line)
+        let tlen = str.len(trimmed)
+        if tlen == 0 { continue }
+
+        // Array-of-tables header: [[stores]] or [[store]]
+        if tlen >= 4 && starts_with(trimmed, "[[") == 1 && (str.byte_at(trimmed, tlen - 1) & 255) == 93 && (str.byte_at(trimmed, tlen - 2) & 255) == 93 {
+            if has_cur == 1 {
+                let eff_ttl = if cur_ttl > 0 { cur_ttl } else { default_ttl }
+                push_store(stores, cur_kind, cur_id, eff_ttl, cur_sub, cur_rg, cur_region, cur_profile, cur_path)
+                has_cur = 0
+            }
+            let tbl = to_lower_ascii(trim_ws(str.slice(trimmed, 2, tlen - 2)))
+            if str.eq(tbl, "stores") == 1 || str.eq(tbl, "store") == 1 {
+                section = 1
+                has_cur = 1
+                cur_kind = ""
+                cur_id = ""
+                cur_ttl = 0
+                cur_sub = ""
+                cur_rg = ""
+                cur_region = ""
+                cur_profile = ""
+                cur_path = ""
+            } else {
+                section = 2
+            }
+            continue
+        }
+
+        // Standard table header: [defaults] / [settings] / [other]
+        if tlen >= 2 && (str.byte_at(trimmed, 0) & 255) == 91 && (str.byte_at(trimmed, tlen - 1) & 255) == 93 {
+            if has_cur == 1 {
+                let eff_ttl = if cur_ttl > 0 { cur_ttl } else { default_ttl }
+                push_store(stores, cur_kind, cur_id, eff_ttl, cur_sub, cur_rg, cur_region, cur_profile, cur_path)
+                has_cur = 0
+            }
+            let tbl = to_lower_ascii(trim_ws(str.slice(trimmed, 1, tlen - 1)))
+            if str.eq(tbl, "defaults") == 1 || str.eq(tbl, "settings") == 1 || str.eq(tbl, "ks") == 1 {
+                section = 0
+            } else {
+                section = 2
+            }
+            continue
+        }
+
+        // Key = Value
+        let eq = find_byte(trimmed, 0, 61)
+        if eq <= 0 { continue }
+        let key = to_lower_ascii(trim_ws(str.slice(trimmed, 0, eq)))
+        let val = strip_quotes(str.slice(trimmed, eq + 1, tlen))
+
+        if section == 0 {
+            if str.eq(key, "refresh_after") == 1 || str.eq(key, "ttl") == 1 {
+                default_ttl = parse_duration_sec(val)
+            } else if str.eq(key, "cache_dir") == 1 {
+                cache_dir = expand_tilde(val, home)
+            } else if str.eq(key, "tmp_dir") == 1 {
+                tmp_dir = expand_tilde(val, home)
+            }
+        } else if section == 1 && has_cur == 1 {
+            if str.eq(key, "provider") == 1 || str.eq(key, "kind") == 1 { cur_kind = val }
+            else if str.eq(key, "id") == 1 || str.eq(key, "name") == 1 { cur_id = val }
+            else if str.eq(key, "refresh_after") == 1 || str.eq(key, "ttl") == 1 { cur_ttl = parse_duration_sec(val) }
+            else if str.eq(key, "subscription") == 1 || str.eq(key, "subscription_id") == 1 { cur_sub = val }
+            else if str.eq(key, "resource_group") == 1 || str.eq(key, "rg") == 1 { cur_rg = val }
+            else if str.eq(key, "region") == 1 { cur_region = val }
+            else if str.eq(key, "profile") == 1 { cur_profile = val }
+            else if str.eq(key, "path") == 1 { cur_path = expand_tilde(val, home) }
+        }
+    }
+
+    if has_cur == 1 {
+        let eff_ttl = if cur_ttl > 0 { cur_ttl } else { default_ttl }
+        push_store(stores, cur_kind, cur_id, eff_ttl, cur_sub, cur_rg, cur_region, cur_profile, cur_path)
+    }
+
+    KsConfig {
+        default_ttl: default_ttl,
+        cache_dir: cache_dir,
+        tmp_dir: tmp_dir,
+        stores: stores
+    }
+}
+
+// ===========================================================================
+// 3. SQLite Index Cache
+// ===========================================================================
+
+struct ClusterList {
+    contexts: StrVec,
+    providers: StrVec,
+    stores: StrVec,
+    subs_or_profiles: StrVec,
+    rgs_or_regions: StrVec,
+    clusters: StrVec,
+    paths: StrVec
+}
+
+fn new_cluster_list() -> ClusterList {
+    ClusterList {
+        contexts: StrVec.with_capacity(32),
+        providers: StrVec.with_capacity(32),
+        stores: StrVec.with_capacity(32),
+        subs_or_profiles: StrVec.with_capacity(32),
+        rgs_or_regions: StrVec.with_capacity(32),
+        clusters: StrVec.with_capacity(32),
+        paths: StrVec.with_capacity(32)
+    }
+}
+
+fn init_cache_db(db: SqliteDb) -> i64 with fs.Read, fs.Write {
+    let _ = db.busy_timeout(3000)
+    let _ = db.enable_wal()
+    let r1 = db.exec("CREATE TABLE IF NOT EXISTS store_meta (store_id TEXT PRIMARY KEY, provider TEXT NOT NULL, updated_at INTEGER NOT NULL);")
+    if r1 != 0 { return r1 }
+    db.exec("CREATE TABLE IF NOT EXISTS clusters (context TEXT PRIMARY KEY, provider TEXT NOT NULL, store_id TEXT NOT NULL, sub_or_profile TEXT NOT NULL DEFAULT '', rg_or_region TEXT NOT NULL DEFAULT '', cluster_name TEXT NOT NULL, file_path TEXT NOT NULL DEFAULT '');")
+}
+
+fn get_store_updated_at(db: SqliteDb, store_id: str) -> i64 with fs.Read, fs.Write {
+    let st = db.prepare("SELECT updated_at FROM store_meta WHERE store_id = ?1;")
+    if st.is_valid() == 0 { return 0 }
+    let _ = st.bind_str(1, store_id)
+    var ts: i64 = 0
+    if st.step() == 100 {
+        ts = st.col_i64(0)
+    }
+    let _ = st.finalize()
+    ts
+}
+
+fn clear_store_clusters(db: SqliteDb, store_id: str) with fs.Read, fs.Write {
+    let st = db.prepare("DELETE FROM clusters WHERE store_id = ?1;")
+    if st.is_valid() == 1 {
+        let _ = st.bind_str(1, store_id)
+        let _ = st.step()
+        let _ = st.finalize()
+    }
+}
+
+fn insert_cluster(
+    db: SqliteDb,
+    context: str,
+    provider: str,
+    store_id: str,
+    sub_or_profile: str,
+    rg_or_region: str,
+    cluster_name: str,
+    file_path: str
+) with fs.Read, fs.Write {
+    let st = db.prepare("INSERT OR REPLACE INTO clusters (context, provider, store_id, sub_or_profile, rg_or_region, cluster_name, file_path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);")
+    if st.is_valid() == 0 { return }
+    let _ = st.bind_str(1, context)
+    let _ = st.bind_str(2, provider)
+    let _ = st.bind_str(3, store_id)
+    let _ = st.bind_str(4, sub_or_profile)
+    let _ = st.bind_str(5, rg_or_region)
+    let _ = st.bind_str(6, cluster_name)
+    let _ = st.bind_str(7, file_path)
+    let _ = st.step()
+    let _ = st.finalize()
+}
+
+fn mark_store_updated(db: SqliteDb, store_id: str, provider: str, now_sec: i64) with fs.Read, fs.Write {
+    let st = db.prepare("INSERT OR REPLACE INTO store_meta (store_id, provider, updated_at) VALUES (?1, ?2, ?3);")
+    if st.is_valid() == 0 { return }
+    let _ = st.bind_str(1, store_id)
+    let _ = st.bind_str(2, provider)
+    let _ = st.bind_i64(3, now_sec)
+    let _ = st.step()
+    let _ = st.finalize()
+}
+
+fn load_cached_clusters(db: SqliteDb, stores: StoreList) -> ClusterList with fs.Read, fs.Write {
+    let out = new_cluster_list()
+    let st = db.prepare("SELECT context, provider, store_id, sub_or_profile, rg_or_region, cluster_name, file_path FROM clusters ORDER BY context ASC;")
+    if st.is_valid() == 0 { return out }
+    while st.step() == 100 {
+        let ctx = st.col_str(0)
+        let prov = st.col_str(1)
+        let sid = st.col_str(2)
+        let sp = st.col_str(3)
+        let rr = st.col_str(4)
+        let cname = st.col_str(5)
+        let fpath = st.col_str(6)
+        // Only return clusters belonging to currently configured stores
+        var active: i64 = 0
+        var i: i64 = 0
+        while i < stores.ids.len() {
+            if str.eq(stores.ids.get(i), sid) == 1 { active = 1; break }
+            i += 1
+        }
+        if active == 1 {
+            out.contexts.push(ctx)
+            out.providers.push(prov)
+            out.stores.push(sid)
+            out.subs_or_profiles.push(sp)
+            out.rgs_or_regions.push(rr)
+            out.clusters.push(cname)
+            out.paths.push(fpath)
+        }
+    }
+    let _ = st.finalize()
+    out
+}
+
+// ===========================================================================
+// 4. Cloud Discovery (Azure AKS, AWS EKS, Local Filesystem)
+// ===========================================================================
+
+fn discover_azure_store(db: SqliteDb, store_id: str, sub_id: str, rg_filter: str, now_sec: i64) -> i64 with fs.Read, fs.Write, sys.Exec {
+    var cmd = StringBuilder.with_capacity(256)
+    cmd.push_str("az aks list --subscription ")
+    cmd.push_str(shell_quote(sub_id))
+    if str.len(rg_filter) > 0 {
+        cmd.push_str(" --resource-group ")
+        cmd.push_str(shell_quote(rg_filter))
+    }
+    cmd.push_str(" --query \"[].[resourceGroup, name]\" -o tsv")
+    let res = os.exec_capture(cmd.finish(), "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        let err_msg = if res.len() >= 3 { trim_ws(res.get(2)) } else { "az aks list failed" }
+        stderr_ln(str.concat("ks: warning: azure store '", str.concat(store_id, str.concat("' failed: ", err_msg))))
+        return -1
+    }
+    let raw = res.get(1)
+    clear_store_clusters(db, store_id)
+    var count: i64 = 0
+    let n = str.len(raw)
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(raw, pos)
+        let line = trim_ws(str.slice(raw, pos, eol))
+        pos = eol + 1
+        if str.len(line) == 0 { continue }
+        let tab = find_byte(line, 0, 9)
+        if tab <= 0 { continue }
+        let rg = trim_ws(str.slice(line, 0, tab))
+        let cname = trim_ws(str.slice(line, tab + 1, str.len(line)))
+        if str.len(rg) == 0 || str.len(cname) == 0 { continue }
+        let ctx = str.concat(store_id, str.concat("/", str.concat(rg, str.concat("/", cname))))
+        insert_cluster(db, ctx, "azure", store_id, sub_id, rg, cname, "")
+        count += 1
+    }
+    mark_store_updated(db, store_id, "azure", now_sec)
+    count
+}
+
+fn discover_eks_store(db: SqliteDb, store_id: str, region: str, profile: str, now_sec: i64) -> i64 with fs.Read, fs.Write, sys.Exec {
+    var cmd = StringBuilder.with_capacity(256)
+    cmd.push_str("aws eks list-clusters")
+    if str.len(region) > 0 {
+        cmd.push_str(" --region ")
+        cmd.push_str(shell_quote(region))
+    }
+    if str.len(profile) > 0 {
+        cmd.push_str(" --profile ")
+        cmd.push_str(shell_quote(profile))
+    }
+    cmd.push_str(" --query \"clusters[]\" --output text")
+    let res = os.exec_capture(cmd.finish(), "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        let err_msg = if res.len() >= 3 { trim_ws(res.get(2)) } else { "aws eks list-clusters failed" }
+        stderr_ln(str.concat("ks: warning: eks store '", str.concat(store_id, str.concat("' failed: ", err_msg))))
+        return -1
+    }
+    let raw = res.get(1)
+    clear_store_clusters(db, store_id)
+    var count: i64 = 0
+    let n = str.len(raw)
+    var pos: i64 = 0
+    // AWS --output text separates list items by tabs or newlines
+    while pos < n {
+        while pos < n {
+            let b = str.byte_at(raw, pos) & 255
+            if b == 9 || b == 10 || b == 13 || b == 32 { pos += 1 } else { break }
+        }
+        if pos >= n { break }
+        var end = pos
+        while end < n {
+            let b = str.byte_at(raw, end) & 255
+            if b == 9 || b == 10 || b == 13 { break }
+            end += 1
+        }
+        let cname = trim_ws(str.slice(raw, pos, end))
+        pos = end + 1
+        if str.len(cname) == 0 || str.eq(cname, "None") == 1 { continue }
+        let reg_label = if str.len(region) > 0 { region } else { "default" }
+        let ctx = str.concat(store_id, str.concat("/", str.concat(reg_label, str.concat("/", cname))))
+        insert_cluster(db, ctx, "eks", store_id, profile, region, cname, "")
+        count += 1
+    }
+    mark_store_updated(db, store_id, "eks", now_sec)
+    count
+}
+
+fn discover_filesystem_store(db: SqliteDb, store_id: str, kc_path: str, now_sec: i64) -> i64 with fs.Read, fs.Write, sys.Exec {
+    if str.len(kc_path) == 0 || os.stat_kind(kc_path) != 1 { return 0 }
+    let cmd = str.concat("kubectl config get-contexts -o name --kubeconfig ", shell_quote(kc_path))
+    let res = os.exec_capture(cmd, "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 { return -1 }
+    let raw = res.get(1)
+    clear_store_clusters(db, store_id)
+    var count: i64 = 0
+    let n = str.len(raw)
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(raw, pos)
+        let cname = trim_ws(str.slice(raw, pos, eol))
+        pos = eol + 1
+        if str.len(cname) == 0 { continue }
+        let ctx = str.concat(store_id, str.concat("/", cname))
+        insert_cluster(db, ctx, "filesystem", store_id, "", "", cname, kc_path)
+        count += 1
+    }
+    mark_store_updated(db, store_id, "filesystem", now_sec)
+    count
+}
+
+fn refresh_stores(db: SqliteDb, stores: StoreList, force: i64, verbose: i64) -> i64 with fs.Read, fs.Write, sys.Exec {
+    let now_sec = os.epoch_ms() / 1000
+    var refreshed: i64 = 0
+    var i: i64 = 0
+    while i < stores.kinds.len() {
+        let kind = stores.kinds.get(i)
+        let sid = stores.ids.get(i)
+        let ttl = stores.ttls[i]
+        let last_ts = get_store_updated_at(db, sid)
+        let is_stale = if force == 1 || last_ts <= 0 || (now_sec - last_ts) >= ttl { 1 } else { 0 }
+        if is_stale == 1 {
+            if verbose == 1 {
+                stderr_ln(str.concat("ks: refreshing ", str.concat(kind, str.concat(" store '", str.concat(sid, "'...")))))
+            }
+            var got: i64 = -1
+            if str.eq(kind, "azure") == 1 {
+                got = discover_azure_store(db, sid, stores.sub_ids.get(i), stores.rgs.get(i), now_sec)
+            } else if str.eq(kind, "eks") == 1 {
+                got = discover_eks_store(db, sid, stores.regions.get(i), stores.profiles.get(i), now_sec)
+            } else if str.eq(kind, "filesystem") == 1 {
+                got = discover_filesystem_store(db, sid, stores.paths.get(i), now_sec)
+            }
+            if got >= 0 {
+                refreshed += 1
+                if verbose == 1 {
+                    stderr_ln(str.concat("ks:   ", str.concat(sid, str.concat(": ", str.concat(str.from_i64(got), " clusters")))))
+                }
+            }
+        }
+        i += 1
+    }
+    refreshed
+}
+
+// ===========================================================================
+// 5. Context Matching (Exact First, Then Multi-Term Case-Insensitive Substring)
+// ===========================================================================
+
+fn match_contexts(contexts: StrVec, terms: StrVec) -> Vec[i64] {
+    var out: Vec[i64] = Vec.with_capacity(8)
+    let n = contexts.len()
+    let tn = terms.len()
+    if tn == 0 { return out }
+
+    // 1. Single exact match takes precedence
+    if tn == 1 {
+        let want = terms.get(0)
+        var i: i64 = 0
+        while i < n {
+            if str.eq(contexts.get(i), want) == 1 {
+                out.push(i)
+                return out
+            }
+            i += 1
+        }
+    }
+
+    // 2. Every term must match a case-insensitive substring
+    var i: i64 = 0
+    while i < n {
+        let ctx = contexts.get(i)
+        var ok: i64 = 1
+        var j: i64 = 0
+        while j < tn {
+            if contains_ci(ctx, terms.get(j)) == 0 {
+                ok = 0
+                break
+            }
+            j += 1
+        }
+        if ok == 1 { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+// ===========================================================================
+// 6. Kubeconfig Materialization & Switching
+// ===========================================================================
+
+fn cleanup_old_tmp_kubeconfig(tmp_dir: str, new_path: str) with fs.Read, fs.Write {
+    let cur_kc = os.getenv("KUBECONFIG")
+    if str.len(cur_kc) == 0 { return }
+    if starts_with(cur_kc, tmp_dir) == 1 && str.eq(cur_kc, new_path) == 0 {
+        let _ = os.unlink(cur_kc)
+    }
+}
+
+fn switch_to_cluster(list: ClusterList, idx: i64, tmp_dir: str) -> i64 with fs.Read, fs.Write, sys.Exec {
+    ensure_dir_chain(tmp_dir)
+    let ctx = list.contexts.get(idx)
+    let prov = list.providers.get(idx)
+    let sp = list.subs_or_profiles.get(idx)
+    let rr = list.rgs_or_regions.get(idx)
+    let cname = list.clusters.get(idx)
+    let fpath = list.paths.get(idx)
+
+    let ts = os.epoch_ms()
+    let pid = os.getpid()
+    let out_kc = str.concat(tmp_dir, str.concat("/config.", str.concat(str.from_i64(pid), str.concat(".", str.concat(str.from_i64(ts), ".yaml")))))
+
+    var cmd = StringBuilder.with_capacity(320)
+    if str.eq(prov, "azure") == 1 {
+        cmd.push_str("az aks get-credentials --subscription ")
+        cmd.push_str(shell_quote(sp))
+        cmd.push_str(" --resource-group ")
+        cmd.push_str(shell_quote(rr))
+        cmd.push_str(" --name ")
+        cmd.push_str(shell_quote(cname))
+        cmd.push_str(" --file ")
+        cmd.push_str(shell_quote(out_kc))
+        cmd.push_str(" --overwrite-existing")
+    } else if str.eq(prov, "eks") == 1 {
+        cmd.push_str("aws eks update-kubeconfig --name ")
+        cmd.push_str(shell_quote(cname))
+        if str.len(rr) > 0 {
+            cmd.push_str(" --region ")
+            cmd.push_str(shell_quote(rr))
+        }
+        if str.len(sp) > 0 {
+            cmd.push_str(" --profile ")
+            cmd.push_str(shell_quote(sp))
+        }
+        cmd.push_str(" --kubeconfig ")
+        cmd.push_str(shell_quote(out_kc))
+    } else if str.eq(prov, "filesystem") == 1 {
+        let data = fs.read_bytes(fpath)
+        if data.len() <= 0 || fs.write_bytes(out_kc, data) == 0 {
+            stderr_ln(str.concat("ks: failed to copy kubeconfig from ", fpath))
+            return 1
+        }
+        cmd.push_str("kubectl config use-context ")
+        cmd.push_str(shell_quote(cname))
+        cmd.push_str(" --kubeconfig ")
+        cmd.push_str(shell_quote(out_kc))
+    } else {
+        stderr_ln(str.concat("ks: unsupported provider: ", prov))
+        return 1
+    }
+
+    let res = os.exec_capture(cmd.finish(), "")
+    if res.len() < 1 || str.eq(res.get(0), "0") == 0 {
+        let _ = os.unlink(out_kc)
+        let emsg = if res.len() >= 3 && str.len(trim_ws(res.get(2))) > 0 { trim_ws(res.get(2)) } else { "failed to fetch kubeconfig" }
+        stderr_ln(str.concat("ks: ", emsg))
+        return 1
+    }
+
+    cleanup_old_tmp_kubeconfig(tmp_dir, out_kc)
+    stderr_ln(str.concat("ks: switched to ", ctx))
+    println(str.concat("export KUBECONFIG=", shell_quote(out_kc)))
+    0
+}
+
+fn interactive_select(list: ClusterList) -> i64 with sys.Exec {
+    var stdin_sb = StringBuilder.with_capacity(list.contexts.len() * 48)
+    var i: i64 = 0
+    while i < list.contexts.len() {
+        let prov = list.providers.get(i)
+        let tag = if str.eq(prov, "azure") == 1 { "[AKS]" } else if str.eq(prov, "eks") == 1 { "[EKS]" } else { "[LOC]" }
+        stdin_sb.push_str(tag)
+        stdin_sb.push_str(" ")
+        stdin_sb.push_str(list.contexts.get(i))
+        stdin_sb.push_str("\n")
+        i += 1
+    }
+    let res = os.exec_capture("fzf --height=45% --reverse --header='Select Kubernetes cluster (ks)'", stdin_sb.finish())
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        stderr_ln("ks: no context selected")
+        return -1
+    }
+    let picked = trim_ws(res.get(1))
+    if str.len(picked) <= 6 {
+        stderr_ln("ks: no context selected")
+        return -1
+    }
+    // Strip "[AKS] " / "[EKS] " / "[LOC] " prefix (6 bytes)
+    let ctx = str.slice(picked, 6, str.len(picked))
+    var k: i64 = 0
+    while k < list.contexts.len() {
+        if str.eq(list.contexts.get(k), ctx) == 1 { return k }
+        k += 1
+    }
+    return -1
+}
+
+// ===========================================================================
+// 7. Output Generators: JSON, Help, Shell Init, and `--skill`
+// ===========================================================================
+
+fn build_clusters_json(list: ClusterList) -> str {
+    var sb = StringBuilder.with_capacity(2048)
+    sb.push_str("[")
+    var i: i64 = 0
+    while i < list.contexts.len() {
+        if i > 0 { sb.push_byte(44) }
+        sb.push_str("{\"context\":")
+        push_json_str(sb, list.contexts.get(i))
+        sb.push_str(",\"provider\":")
+        push_json_str(sb, list.providers.get(i))
+        sb.push_str(",\"store\":")
+        push_json_str(sb, list.stores.get(i))
+        sb.push_str(",\"scope\":")
+        push_json_str(sb, list.rgs_or_regions.get(i))
+        sb.push_str(",\"cluster\":")
+        push_json_str(sb, list.clusters.get(i))
+        sb.push_byte(125)
+        i += 1
+    }
+    sb.push_str("]")
+    sb.finish()
+}
+
+fn print_help() {
+    println("ks — Unified Kubernetes context switcher for Azure AKS & AWS EKS (pure Ichor)")
+    println("")
+    println("Usage:")
+    println("  ks                           Interactive fzf picker (TTY) or list contexts (non-TTY)")
+    println("  ks list [--json]             List all discovered clusters (one per line, or JSON)")
+    println("  ks <name>                    Switch to an exact context name (case-sensitive)")
+    println("  ks <term> [...]              Switch to the unique context matching all terms")
+    println("  ks refresh                   Force refresh cluster index from Azure / AWS")
+    println("  ks current                   Show active KUBECONFIG and kubectl current-context")
+    println("  ks config [path]             Print starter config.toml template (or show config path)")
+    println("  ks init <zsh|bash>           Print shell wrapper function so `ks` sets KUBECONFIG automatically")
+    println("  ks --skill                   Output Markdown skill guide for LLMs / agents")
+    println("  ks --help | -h               Show this help")
+    println("  ks --version | -V            Show version")
+    println("")
+    println("Global options:")
+    println("  --config <path>              Config TOML path (default: ~/.config/ks/config.toml or $KS_CONFIG)")
+    println("  --refresh                    Force cloud index refresh before listing/switching")
+    println("  -i, --interactive            Force interactive fzf selection")
+    println("")
+    println("Exit codes:")
+    println("  0  Success (listed, switched, or help/skill printed)")
+    println("  1  No contexts available, no match, or cloud CLI error")
+    println("  2  Ambiguous match (candidates printed to stderr)")
+}
+
+fn print_config_template() {
+    println("# ~/.config/ks/config.toml — ks Kubernetes switcher configuration")
+    println("refresh_after = \"2h\"")
+    println("# cache_dir = \"~/.cache/ks\"")
+    println("# tmp_dir = \"~/.kube/.ks_tmp\"")
+    println("")
+    println("[[stores]]")
+    println("id = \"azure-prod\"")
+    println("provider = \"azure\"")
+    println("subscription = \"00000000-0000-0000-0000-000000000000\"")
+    println("# resource_group = \"rg-prod\"   # optional filter")
+    println("# refresh_after = \"1h\"         # optional per-store override")
+    println("")
+    println("[[stores]]")
+    println("id = \"aws-prod\"")
+    println("provider = \"aws\"               # or \"eks\"")
+    println("region = \"us-east-1\"")
+    println("# profile = \"prod\"             # optional AWS CLI profile")
+    println("")
+    println("[[stores]]")
+    println("id = \"local\"")
+    println("provider = \"local\"             # or \"filesystem\"")
+    println("path = \"~/.kube/config\"")
+}
+
+fn print_init_shell(shell: str) {
+    if str.eq(shell, "bash") == 1 || str.eq(shell, "zsh") == 1 {
+        println("# ks shell integration — add to your ~/.zshrc or ~/.bashrc:")
+        println("#   eval \"$(ks init zsh)\"")
+        println("ks() {")
+        println("  if [ \"$#\" -gt 0 ]; then")
+        println("    case \"$1\" in")
+        println("      --help|-h|--version|-V|--skill|list|ls|-l|refresh|current|init|config)")
+        println("        command ks \"$@\"")
+        println("        return")
+        println("        ;;")
+        println("    esac")
+        println("  fi")
+        println("  local out")
+        println("  out=\"$(command ks \"$@\")\" || return")
+        println("  case \"$out\" in")
+        println("    \"export KUBECONFIG=\"*) eval \"$out\" ;;")
+        println("    *) [ -n \"$out\" ] && printf '%s\\n' \"$out\" ;;")
+        println("  esac")
+        println("}")
+    } else {
+        println("# Unsupported shell. Use: eval \"$(ks init zsh)\" or eval \"$(ks init bash)\"")
+    }
+}
+
+fn print_skill_md() {
+    println("---")
+    println("name: ks")
+    println("description: Switch Kubernetes cluster contexts across Azure AKS, AWS EKS, and local kubeconfigs via the `ks` CLI so `kubectl` runs directly against the chosen cluster.")
+    println("---")
+    println("")
+    println("# `ks` — Kubernetes Context Switcher (LLM Guide)")
+    println("")
+    println("Use `ks` to discover Kubernetes clusters configured across Azure AKS, AWS EKS, and local kubeconfigs, and export `KUBECONFIG` so subsequent `kubectl` commands target that cluster without extra flags.")
+    println("")
+    println("## Important Shell Rule")
+    println("")
+    println("A child process cannot mutate its parent shell's environment. When running `ks` in a non-interactive shell or tool call, ALWAYS apply the switch with `eval` in the same command/subshell as `kubectl`:")
+    println("")
+    println("```sh")
+    println("eval \"$(ks <term1> [term2 ...])\" && kubectl get pods -A")
+    println("```")
+    println("")
+    println("In an interactive zsh/bash session where `eval \"$(ks init zsh)\"` is loaded, `ks <term>` applies `KUBECONFIG` automatically.")
+    println("")
+    println("## Core Commands")
+    println("")
+    println("| Command | Purpose |")
+    println("|---|---|")
+    println("| `ks list` | List all available contexts, one per line (`<store>/<rg-or-region>/<cluster>`). |")
+    println("| `ks list --json` | Machine-readable JSON array of `{context, provider, store, scope, cluster}`. |")
+    println("| `eval \"$(ks <exact-context>)\"` | Switch to an exact context name (case-sensitive). |")
+    println("| `eval \"$(ks <term1> <term2>)\"` | Switch to the unique context containing all terms (case-insensitive). |")
+    println("| `ks refresh` | Force a live refresh of the Azure AKS / AWS EKS cluster index cache. |")
+    println("| `ks current` | Print the current `KUBECONFIG` and active `kubectl` context. |")
+    println("| `ks config` | Print a starter `~/.config/ks/config.toml` template (`ks config path` prints the active path). |")
+    println("")
+    println("## Configuration")
+    println("")
+    println("Clusters are configured in `~/.config/ks/config.toml` (override with `KS_CONFIG` or `--config <path>`).")
+    println("")
+    println("## Matching & Exit Codes")
+    println("")
+    println("- **Exact match** (single argument) takes precedence over substring matching.")
+    println("- **Substring match**: every argument must appear (case-insensitive) in the context name.")
+    println("- **Exit `0`**: Contexts listed or unique match switched (`stdout`: `export KUBECONFIG='...'`, `stderr`: `ks: switched to <context>`).")
+    println("- **Exit `1`**: No contexts found, no match (all available contexts printed to `stderr`), or cloud CLI (`az`/`aws`) error.")
+    println("- **Exit `2`**: Ambiguous match — multiple contexts matched; all matching candidates are printed to `stderr`. Re-run with an additional term or the exact context name.")
+    println("")
+    println("## Recommended Agent Workflow")
+    println("")
+    println("1. **Discover clusters first** (fast, reads local SQLite cache):")
+    println("   ```sh")
+    println("   ks list")
+    println("   ```")
+    println("2. **Switch and run `kubectl` in one command**:")
+    println("   ```sh")
+    println("   eval \"$(ks gitlab prod)\" && kubectl get nodes")
+    println("   ```")
+    println("3. **If a cluster is missing or stale**, refresh the index:")
+    println("   ```sh")
+    println("   ks refresh && ks list")
+    println("   ```")
+    println("4. **Never prompt interactively** — pass `ks list` or explicit search terms so `fzf` is never invoked.")
+}
+
+// ===========================================================================
+// 8. Main Entrypoint
+// ===========================================================================
+
+fn resolve_config_path(explicit: str, home: str) -> str with fs.Read {
+    if str.len(explicit) > 0 { return expand_tilde(explicit, home) }
+    let env_cfg = os.getenv("KS_CONFIG")
+    if str.len(env_cfg) > 0 { return expand_tilde(env_cfg, home) }
+    str.concat(home, "/.config/ks/config.toml")
+}
+
+pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec {
+    let argc = sys.argc()
+    var cfg_flag = ""
+    var force_refresh: i64 = 0
+    var force_interactive: i64 = 0
+    var json_out: i64 = 0
+    var pos_args = StrVec.with_capacity(8)
+
+    var ai: i64 = 1
+    while ai < argc {
+        let a = sys.arg(ai)
+        if str.eq(a, "--help") == 1 || str.eq(a, "-h") == 1 {
+            print_help()
+            return 0
+        } else if str.eq(a, "--version") == 1 || str.eq(a, "-V") == 1 {
+            println("ks 0.1.0")
+            return 0
+        } else if str.eq(a, "--skill") == 1 {
+            print_skill_md()
+            return 0
+        } else if str.eq(a, "--refresh") == 1 {
+            force_refresh = 1
+            ai += 1
+        } else if str.eq(a, "-i") == 1 || str.eq(a, "--interactive") == 1 {
+            force_interactive = 1
+            ai += 1
+        } else if str.eq(a, "--json") == 1 {
+            json_out = 1
+            ai += 1
+        } else if str.eq(a, "--config") == 1 && ai + 1 < argc {
+            cfg_flag = sys.arg(ai + 1)
+            ai += 2
+        } else {
+            pos_args.push(a)
+            ai += 1
+        }
+    }
+
+    // Commands that don't require cloud config
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "init") == 1 {
+        let sh = if pos_args.len() >= 2 { pos_args.get(1) } else { "zsh" }
+        print_init_shell(sh)
+        return 0
+    }
+
+    let home = os.getenv("HOME")
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "config") == 1 {
+        if pos_args.len() >= 2 && str.eq(pos_args.get(1), "path") == 1 {
+            println(resolve_config_path(cfg_flag, home))
+        } else {
+            print_config_template()
+        }
+        return 0
+    }
+
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "current") == 1 {
+        let kc = os.getenv("KUBECONFIG")
+        println(str.concat("KUBECONFIG=", if str.len(kc) > 0 { kc } else { "(default ~/.kube/config)" }))
+        let r = os.exec_capture("kubectl config current-context", "")
+        if r.len() >= 2 && str.eq(r.get(0), "0") == 1 {
+            println(str.concat("context=", trim_ws(r.get(1))))
+        } else {
+            println("context=(none)")
+        }
+        return 0
+    }
+
+    let cfg_path = resolve_config_path(cfg_flag, home)
+    if os.stat_kind(cfg_path) != 1 {
+        stderr_ln(str.concat("ks: config file not found: ", cfg_path))
+        stderr_ln("ks: generate a starter config with: mkdir -p ~/.config/ks && ks config > ~/.config/ks/config.toml")
+        return 1
+    }
+
+    let cfg_text = fs.read_text(cfg_path)
+    let cfg = parse_toml_config(cfg_text, home)
+    let stores = cfg.stores
+    if stores.kinds.len() == 0 {
+        stderr_ln(str.concat("ks: no [[stores]] entries configured in ", cfg_path))
+        return 1
+    }
+
+    let env_cache = os.getenv("KS_CACHE_DIR")
+    let cache_dir = if str.len(env_cache) > 0 {
+        expand_tilde(env_cache, home)
+    } else if str.len(cfg.cache_dir) > 0 {
+        cfg.cache_dir
+    } else {
+        str.concat(home, "/.cache/ks")
+    }
+    let env_tmp = os.getenv("KS_TMP_DIR")
+    let tmp_dir = if str.len(env_tmp) > 0 {
+        expand_tilde(env_tmp, home)
+    } else if str.len(cfg.tmp_dir) > 0 {
+        cfg.tmp_dir
+    } else {
+        str.concat(home, "/.kube/.ks_tmp")
+    }
+    ensure_dir_chain(cache_dir)
+
+    let db_path = str.concat(cache_dir, "/index.db")
+    let db = sqlite.connect(db_path)
+    if db.is_open() == 0 {
+        stderr_ln(str.concat("ks: failed to open cache db: ", db_path))
+        return 1
+    }
+    if init_cache_db(db) != 0 {
+        stderr_ln(str.concat("ks: cache db error: ", db.errmsg()))
+        let _ = db.close()
+        return 1
+    }
+
+    // Explicit `ks refresh`
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "refresh") == 1 {
+        let _ = refresh_stores(db, stores, 1, 1)
+        let list = load_cached_clusters(db, stores)
+        stderr_ln(str.concat("ks: total cached clusters: ", str.from_i64(list.contexts.len())))
+        let _ = db.close()
+        return 0
+    }
+
+    // Auto-refresh stale stores (or forced via --refresh)
+    let _ = refresh_stores(db, stores, force_refresh, 0)
+    let list = load_cached_clusters(db, stores)
+
+    // Explicit `ks list` / `ks ls` / `ks -l`
+    let is_list_cmd = if pos_args.len() >= 1 && (str.eq(pos_args.get(0), "list") == 1 || str.eq(pos_args.get(0), "ls") == 1 || str.eq(pos_args.get(0), "-l") == 1) { 1 } else { 0 }
+
+    if list.contexts.len() == 0 {
+        if is_list_cmd == 1 && json_out == 1 {
+            println("[]")
+            let _ = db.close()
+            return 0
+        }
+        stderr_ln("ks: no Kubernetes clusters found across configured stores (check az/aws login or run `ks refresh`)")
+        let _ = db.close()
+        return 1
+    }
+
+    if is_list_cmd == 1 {
+        if json_out == 1 {
+            println(build_clusters_json(list))
+        } else {
+            var i: i64 = 0
+            while i < list.contexts.len() {
+                println(list.contexts.get(i))
+                i += 1
+            }
+        }
+        let _ = db.close()
+        return 0
+    }
+
+    // No positional args: interactive fzf if TTY (or -i), else list (non-interactive LLM fallback)
+    if pos_args.len() == 0 {
+        if force_interactive == 1 || os.isatty(0) == 1 {
+            let picked = interactive_select(list)
+            if picked < 0 {
+                let _ = db.close()
+                return 1
+            }
+            let rc = switch_to_cluster(list, picked, tmp_dir)
+            let _ = db.close()
+            return rc
+        } else {
+            if json_out == 1 {
+                println(build_clusters_json(list))
+            } else {
+                var i: i64 = 0
+                while i < list.contexts.len() {
+                    println(list.contexts.get(i))
+                    i += 1
+                }
+            }
+            let _ = db.close()
+            return 0
+        }
+    }
+
+    // Non-interactive matching (`ks <exact>` or `ks <term1> <term2> ...`)
+    let matches = match_contexts(list.contexts, pos_args)
+    if matches.len() == 0 {
+        var qsb = StringBuilder.with_capacity(64)
+        var qi: i64 = 0
+        while qi < pos_args.len() {
+            if qi > 0 { qsb.push_byte(32) }
+            qsb.push_str(pos_args.get(qi))
+            qi += 1
+        }
+        stderr_ln(str.concat("ks: no context matches: ", qsb.finish()))
+        stderr_ln("ks: available contexts:")
+        var i: i64 = 0
+        while i < list.contexts.len() {
+            stderr_ln(str.concat("  ", list.contexts.get(i)))
+            i += 1
+        }
+        let _ = db.close()
+        return 1
+    }
+
+    if matches.len() > 1 {
+        var qsb = StringBuilder.with_capacity(64)
+        var qi: i64 = 0
+        while qi < pos_args.len() {
+            if qi > 0 { qsb.push_byte(32) }
+            qsb.push_str(pos_args.get(qi))
+            qi += 1
+        }
+        stderr_ln(str.concat("ks: ambiguous, ", str.concat(str.from_i64(matches.len()), str.concat(" contexts match: ", qsb.finish()))))
+        var i: i64 = 0
+        while i < matches.len() {
+            stderr_ln(str.concat("  ", list.contexts.get(matches[i])))
+            i += 1
+        }
+        let _ = db.close()
+        return 2
+    }
+
+    let rc = switch_to_cluster(list, matches[0], tmp_dir)
+    let _ = db.close()
+    rc
+}
+
+// ===========================================================================
+// 9. Built-in Unit Tests (`./bin/ichor test ks.ichor`)
+// ===========================================================================
+
+test "parse_toml_config_azure_eks_local" {
+    let sample = "# ks config\nrefresh_after = \"1h\"\ncache_dir = \"~/.cache/ks-custom\"\ntmp_dir = \"~/.kube/.ks_tmp_custom\"\n\n[[stores]]\nid = \"gitlab\"\nprovider = \"azure\"\nsubscription = \"11111111-2222-3333-4444-555555555555\" # inline comment\n\n[[stores]]\nid = \"prod-eks\"\nprovider = \"aws\"\nrefresh_after = \"30m\"\nregion = \"us-east-1\"\nprofile = \"prod-admin\"\n\n[[stores]]\nid = \"local\"\nprovider = \"local\"\npath = \"~/.kube/config\"\n"
+    let cfg = parse_toml_config(sample, "/Users/test")
+    assert cfg.default_ttl == 3600
+    assert str.eq(cfg.cache_dir, "/Users/test/.cache/ks-custom") == 1
+    assert str.eq(cfg.tmp_dir, "/Users/test/.kube/.ks_tmp_custom") == 1
+
+    let s = cfg.stores
+    assert s.kinds.len() == 3
+    assert str.eq(s.kinds.get(0), "azure") == 1
+    assert str.eq(s.ids.get(0), "gitlab") == 1
+    assert s.ttls[0] == 3600
+    assert str.eq(s.sub_ids.get(0), "11111111-2222-3333-4444-555555555555") == 1
+
+    assert str.eq(s.kinds.get(1), "eks") == 1
+    assert str.eq(s.ids.get(1), "prod-eks") == 1
+    assert s.ttls[1] == 1800
+    assert str.eq(s.regions.get(1), "us-east-1") == 1
+    assert str.eq(s.profiles.get(1), "prod-admin") == 1
+
+    assert str.eq(s.kinds.get(2), "filesystem") == 1
+    assert str.eq(s.paths.get(2), "/Users/test/.kube/config") == 1
+}
+
+test "context_matching_exact_and_multi_term" {
+    var ctxs = StrVec.with_capacity(8)
+    ctxs.push("gitlab/rg-prod/aks-eu")
+    ctxs.push("gitlab/rg-prod/aks-eu-2")
+    ctxs.push("aws-prod/us-east-1/eks-main")
+
+    // Exact match takes precedence over substring
+    var t1 = StrVec.with_capacity(2)
+    t1.push("gitlab/rg-prod/aks-eu")
+    let m1 = match_contexts(ctxs, t1)
+    assert m1.len() == 1 && m1[0] == 0
+
+    // Ambiguous substring match
+    var t2 = StrVec.with_capacity(2)
+    t2.push("gitlab")
+    t2.push("EU")
+    let m2 = match_contexts(ctxs, t2)
+    assert m2.len() == 2
+
+    // Unique multi-term match
+    var t3 = StrVec.with_capacity(2)
+    t3.push("aws")
+    t3.push("MAIN")
+    let m3 = match_contexts(ctxs, t3)
+    assert m3.len() == 1 && m3[0] == 2
+
+    // No match
+    var t4 = StrVec.with_capacity(2)
+    t4.push("nonexistent")
+    let m4 = match_contexts(ctxs, t4)
+    assert m4.len() == 0
+}
+
+test "sqlite_cache_and_json" {
+    let db = sqlite.connect(":memory:")
+    assert db.is_open() == 1
+    assert init_cache_db(db) == 0
+
+    let stores = new_store_list()
+    push_store(stores, "azure", "gitlab", 7200, "sub-1", "", "", "", "")
+    push_store(stores, "eks", "aws-prod", 1800, "", "", "us-east-1", "prod", "")
+
+    insert_cluster(db, "gitlab/rg-a/aks-1", "azure", "gitlab", "sub-1", "rg-a", "aks-1", "")
+    insert_cluster(db, "aws-prod/us-east-1/eks-1", "eks", "aws-prod", "prod", "us-east-1", "eks-1", "")
+    mark_store_updated(db, "gitlab", "azure", 1000)
+    assert get_store_updated_at(db, "gitlab") == 1000
+
+    let list = load_cached_clusters(db, stores)
+    assert list.contexts.len() == 2
+    let j = build_clusters_json(list)
+    assert str.contains(j, "\"provider\":\"azure\"") == 1
+    assert str.contains(j, "\"provider\":\"eks\"") == 1
+    assert str.contains(j, "\"cluster\":\"eks-1\"") == 1
+
+    assert db.close() == 0
+}

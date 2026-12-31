@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      ICHOR_VERSION: "0.12.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Download Ichor compiler, runtime, and std
+        run: |
+          mkdir -p bin
+          curl -fsSL "https://github.com/yetone/ichor/releases/download/v${ICHOR_VERSION}/ichor-${ICHOR_VERSION}-linux-x64" -o bin/ichor
+          chmod +x bin/ichor
+          curl -fsSL "https://github.com/yetone/ichor/archive/refs/tags/v${ICHOR_VERSION}.tar.gz" | \
+            tar -xz --strip-components=1 "ichor-${ICHOR_VERSION}/runtime" "ichor-${ICHOR_VERSION}/std"
+          ./bin/ichor --version
+
+      - name: Verify, test, and cross-compile release binaries
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ./bin/ichor check ks.ichor
+          ./bin/ichor test ks.ichor
+          mkdir -p dist
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target macos-arm64 -o "dist/ks-${VERSION}-darwin-arm64"
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target linux-x64   -o "dist/ks-${VERSION}-linux-x64"
+          PATH=/nonexistent ./bin/ichor build ks.ichor --target linux-arm64 -o "dist/ks-${VERSION}-linux-arm64"
+          "./dist/ks-${VERSION}-linux-x64" --version
+          cd dist
+          sha256sum "ks-${VERSION}-"* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "ks ${TAG}" \
+              --generate-notes
+          fi
