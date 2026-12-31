@@ -28,7 +28,7 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/ylchen07/ks
 
 ```sh
 # Example for macOS Apple Silicon:
-curl -fsSL https://github.com/ylchen07/ks/releases/latest/download/ks-0.1.0-darwin-arm64 -o ~/.local/bin/ks
+curl -fsSL https://github.com/ylchen07/ks/releases/latest/download/ks-0.1.1-darwin-arm64 -o ~/.local/bin/ks
 chmod +x ~/.local/bin/ks
 ```
 
