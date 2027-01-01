@@ -1,6 +1,6 @@
 # `ks` — Unified Kubernetes Context Switcher
 
-A fast, zero-dependency (~114 KB) Kubernetes context switcher written in pure [Ichor](https://ichorlang.org/) (`v0.24.0`).
+A fast, zero-dependency (~114 KB) Kubernetes context switcher written in pure [Ichor](https://ichorlang.org/) (`v0.31.0`).
 
 `ks` replaces `kubeswitch` / `sk` / `skl` with a single binary that works for both **humans** (interactive `fzf` picker) and **LLMs / agents** (deterministic non-interactive matching, JSON output, and built-in `--skill` documentation).
 
