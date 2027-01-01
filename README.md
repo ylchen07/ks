@@ -1,6 +1,6 @@
 # `ks` — Unified Kubernetes Context Switcher
 
-A fast, zero-dependency (~114 KB) Kubernetes context switcher written in pure [Ichor](https://ichorlang.org/) (`v0.12.0`).
+A fast, zero-dependency (~114 KB) Kubernetes context switcher written in pure [Ichor](https://ichorlang.org/) (`v0.24.0`).
 
 `ks` replaces `kubeswitch` / `sk` / `skl` with a single binary that works for both **humans** (interactive `fzf` picker) and **LLMs / agents** (deterministic non-interactive matching, JSON output, and built-in `--skill` documentation).
 
@@ -28,7 +28,7 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/ylchen07/ks
 
 ```sh
 # Example for macOS Apple Silicon:
-curl -fsSL https://github.com/ylchen07/ks/releases/latest/download/ks-0.1.1-darwin-arm64 -o ~/.local/bin/ks
+curl -fsSL https://github.com/ylchen07/ks/releases/latest/download/ks-0.1.2-darwin-arm64 -o ~/.local/bin/ks
 chmod +x ~/.local/bin/ks
 ```
 

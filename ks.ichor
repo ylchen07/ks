@@ -1145,7 +1145,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec {
             print_help()
             return 0
         } else if str.eq(a, "--version") == 1 || str.eq(a, "-V") == 1 {
-            println("ks 0.1.1")
+            println("ks 0.1.2")
             return 0
         } else if str.eq(a, "--skill") == 1 {
             print_skill_md()
