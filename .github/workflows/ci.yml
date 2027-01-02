@@ -9,7 +9,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     env:
-      ICHOR_VERSION: "0.31.0"
+      ICHOR_VERSION: "0.40.0"
     steps:
       - uses: actions/checkout@v4
 

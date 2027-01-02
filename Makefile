@@ -1,4 +1,4 @@
-ICHOR_VERSION ?= 0.31.0
+ICHOR_VERSION ?= 0.40.0
 VERSION ?= 0.1.3
 ICHOR := ./bin/ichor
 
